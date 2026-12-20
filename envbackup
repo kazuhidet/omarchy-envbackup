@@ -5,6 +5,7 @@
 #   envbackup backup [-q]    今すぐバックアップ（-q: タイマー用。結果は通知で出す）
 #   envbackup status         リポジトリごとの最新のスナップショット
 #   envbackup snapshots      スナップショットの一覧
+#   envbackup cleanup        古い世代の整理・未使用データの容量解放
 #   envbackup unlock         リポジトリの古いロックだけを解除する
 #   envbackup restore-file   ファイルを 1 つ選んで取り出す（必要なら元の場所に戻す）
 #   envbackup restore        新規インストール後の全体復元ウィザード
@@ -236,6 +237,47 @@ cmd_unlock() (
   restic -r "$url" unlock
 )
 
+cmd_cleanup() (
+  mkdir -p "$STATE_DIR" || exit 1
+  exec 9>"$STATE_DIR/lock"
+  flock -n 9 || die "別のバックアップ・復元・整理が実行中です"
+  local url mode count
+  local policy=()
+  url=$(pick_repo) || exit 1
+  [ -n "$url" ] || exit 0
+  mode=$(gum choose --header "古いバックアップを整理" \
+    "設定済みの保存世代で整理" "各種類の最新N世代を残す" "未使用データだけを解放" "戻る") || exit 0
+  case "$mode" in
+    設定済みの保存世代で整理)
+      policy=("${KEEP[@]}")
+      ;;
+    各種類の最新N世代を残す)
+      count=$(gum input --header "各種類（home・system・pkgcache など）で残す世代数" --value 3) || exit 0
+      [[ "$count" =~ ^[1-9][0-9]{0,3}$ ]] || die "世代数は1～9999の整数で入力してください"
+      policy=(--keep-last "$count")
+      ;;
+    未使用データだけを解放) ;;
+    戻る|"") exit 0 ;;
+    *) die "整理方法が不正です" ;;
+  esac
+
+  if [ "$mode" = "未使用データだけを解放" ]; then
+    say "残っているスナップショットは削除しません。容量解放の予定を確認します。"
+    rs -r "$url" prune --dry-run || exit 1
+  else
+    say "現在のホスト（$HOST）の各種類について、残す世代と削除する世代を確認します。"
+    rs -r "$url" forget --host "$HOST" --group-by host,tags "${policy[@]}" --dry-run || exit 1
+  fi
+  gum confirm --default=false "表示した内容で整理し、未使用データを削除しますか？削除した世代には戻せません。" || exit 0
+
+  if [ "$mode" != "未使用データだけを解放" ]; then
+    rs -r "$url" forget --host "$HOST" --group-by host,tags "${policy[@]}" || exit 1
+  fi
+  # Run prune even if forget removed nothing (e.g. earlier weekday cleanup).
+  rs -r "$url" prune || exit 1
+  say "バックアップの整理と容量解放が完了しました。"
+)
+
 # スナップショットを選ぶ。$1 = タグ
 pick_snapshot() {
   local url=$1 tag=$2 line
@@ -312,12 +354,13 @@ cmd_menu() {
   local c
   while true; do
     c=$(gum choose --header "環境のバックアップ" \
-      "今すぐバックアップ" "状態" "スナップショット一覧" "ファイルを取り出す" "全体を復元する" "フォルダとして開く" \
+      "今すぐバックアップ" "状態" "スナップショット一覧" "古いバックアップを整理" "ファイルを取り出す" "全体を復元する" "フォルダとして開く" \
       "設定ファイルを開く" "パスフレーズとリポジトリの準備" "終了") || return 0
     case $c in
       今すぐバックアップ) cmd_backup || true ;;
       状態) cmd_status || true ;;
       スナップショット一覧) cmd_snapshots || true ;;
+      古いバックアップを整理) cmd_cleanup || true ;;
       ファイルを取り出す) cmd_restore_file || true ;;
       全体を復元する) cmd_restore || true ;;
       フォルダとして開く) cmd_mount || true ;;
@@ -334,11 +377,12 @@ case "${1:-menu}" in
   backup) shift; cmd_backup "$@" ;;
   status) cmd_status ;;
   snapshots) cmd_snapshots ;;
+  cleanup) cmd_cleanup ;;
   unlock) cmd_unlock ;;
   restore-file) cmd_restore_file ;;
   restore) cmd_restore ;;
   mount) cmd_mount ;;
   export-tool) copy_tool_to_usb && echo "USB に置きました: $(usb_mountpoint)/envbackup-tool" ;;
   menu) cmd_menu ;;
-  *) sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+  *) sed -n '2,/^set -euo pipefail/{ /^set -euo pipefail/d; p; }' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
 esac
