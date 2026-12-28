@@ -7,7 +7,7 @@
 #   envbackup snapshots      スナップショットの一覧
 #   envbackup cleanup        古い世代の整理・未使用データの容量解放
 #   envbackup unlock         リポジトリの古いロックだけを解除する
-#   envbackup restore-file   ファイルを 1 つ選んで取り出す（必要なら元の場所に戻す）
+#   envbackup restore-file   ファイルを 1 つ選んで取り出す（必要なら元の場所に戻す）。ホーム・システム・起動領域から選べる
 #   envbackup restore        新規インストール後の全体復元ウィザード
 #   envbackup mount          スナップショットをフォルダとして開く
 #   envbackup export-tool    ツール一式と BOOTSTRAP.md を USB に置く（バックアップのたびにも自動で行う）
@@ -31,6 +31,9 @@ HOST=$(hostname)
 # shellcheck source=config.default.sh
 [ -f "$CONF" ] || { echo "設定がありません: $CONF（install.sh を実行してください）" >&2; exit 1; }
 source "$CONF"
+# 起動領域（/boot、ESP）と取り出したファームウェア。古い設定ファイルには無いので既定値を入れる。
+# sudoers/envbackup-backup の envbackup-systar の引数と同じ順序にすること。
+if [ -z "${BOOT_PATHS+x}" ]; then BOOT_PATHS=(boot efi usr/lib/firmware/updates); fi
 
 export RESTIC_PASSWORD_COMMAND="secret-tool lookup service $SECRET_ID"
 
@@ -110,7 +113,29 @@ make_lists() {
   mise ls > "$L/mise-ls.txt" 2>&1 || true
   lsblk -o NAME,SIZE,FSTYPE,LABEL,PARTTYPENAME,UUID > "$L/lsblk.txt"
   cat /proc/cmdline > "$L/proc-cmdline.txt"
+  make_boot_info > "$L/boot-info.txt" 2>&1 || true
   { uname -r; omarchy version 2>/dev/null || true; date -Is; } > "$L/system-info.txt"
+}
+
+# 起動経路の記録。新しいインストールでは場所や仕組みが変わるので、戻すときの判断材料にする。
+make_boot_info() {
+  echo "## mounts（パス、それを含むファイルシステム）"
+  local t
+  for t in /boot /boot/efi /efi; do
+    [ -e "$t" ] && echo "$t: $(findmnt -no TARGET,SOURCE,FSTYPE,UUID -T "$t" 2>/dev/null)"
+  done
+  echo; echo "## efibootmgr -v"; efibootmgr -v 2>&1 || true
+  echo; echo "## bootctl status"; bootctl status --no-pager 2>&1 || true
+  echo; echo "## /boot"; ls -la /boot 2>&1 || true
+  local esp
+  for esp in /boot/efi /efi /boot; do
+    if mountpoint -q "$esp" 2>/dev/null; then
+      echo; echo "## ESP の中身: $esp"
+      find "$esp" -maxdepth 3 \( -type f -o -type l \) -printf '%10s  %TY-%Tm-%Td  %p\n' 2>/dev/null | sort -k3 || true
+      break
+    fi
+  done
+  echo; echo "## kernel packages"; pacman -Q 2>/dev/null | grep -E '^linux|dtbs|firmware|grub|limine|systemd-boot|ukify' || true
 }
 
 # 読めないファイルがあるスナップショットを成功扱いにしない。
@@ -146,6 +171,12 @@ backup_one() {
   say "\n== $name: システム（root の tar）"
   rs -r "$url" backup "${quiet[@]}" --host "$HOST" --tag system \
     --stdin-filename system.tar --stdin-from-command -- sudo -n "$SYSTAR" "${SYSTEM_PATHS[@]}" || incomplete=1
+
+  if [ ${#BOOT_PATHS[@]} -gt 0 ]; then
+    say "\n== $name: 起動領域とファームウェア（root の tar）"
+    rs -r "$url" backup "${quiet[@]}" --host "$HOST" --tag boot \
+      --stdin-filename boot.tar --stdin-from-command -- sudo -n "$SYSTAR" "${BOOT_PATHS[@]}" || incomplete=1
+  fi
 
   if [ "${PKGCACHE:-0}" = 1 ]; then
     say "\n== $name: pacman のキャッシュ"
@@ -308,7 +339,7 @@ offer_put_back() {
 cmd_restore_file() {
   local url kind snap path ts out
   url=$(pick_repo)
-  kind=$(gum choose --header "どれから取り出しますか" "ホーム" "システム（/etc など）") || return 0
+  kind=$(gum choose --header "どれから取り出しますか" "ホーム" "システム（/etc など）" "起動領域（/boot、ESP、ファームウェア）") || return 0
   ts=$(date +%Y%m%d-%H%M%S)
   if [ "$kind" = "ホーム" ]; then
     snap=$(pick_snapshot "$url" home) || return 0
@@ -319,13 +350,18 @@ cmd_restore_file() {
     echo "取り出しました: $out$path"
     offer_put_back "$out$path" "$path" 0
   else
-    snap=$(pick_snapshot "$url" system) || return 0
-    echo "system.tar の一覧を読んでいます…"
-    path=$(restic -r "$url" dump "$snap" /system.tar | tar -tf - | grep -v '/$' | gum filter --placeholder "取り出すファイル（/ からの相対パス）") || return 0
-    out=$RESTORE_ROOT/$ts/sys
+    local tag=system
+    [ "$kind" = "システム（/etc など）" ] || tag=boot
+    snap=$(pick_snapshot "$url" "$tag") || return 0
+    echo "$tag.tar の一覧を読んでいます…"
+    path=$(restic -r "$url" dump "$snap" "/$tag.tar" | tar -tf - | grep -v '/$' | gum filter --placeholder "取り出すファイル（/ からの相対パス）") || return 0
+    out=$RESTORE_ROOT/$ts/$tag
     mkdir -p "$out"
-    restic -r "$url" dump "$snap" /system.tar | sudo -n tar -C "$out" --xattrs --acls --numeric-owner -xpf - "$path"
+    restic -r "$url" dump "$snap" "/$tag.tar" | sudo -n tar -C "$out" --xattrs --acls --numeric-owner -xpf - "$path"
     echo "取り出しました: $out/$path（root の所有のまま）"
+    if [ "$tag" = boot ]; then
+      warn "起動領域のファイルです。新しいインストールでは起動の仕組みや場所が違うことがあります。戻す前に boot-info.txt と見比べてください。"
+    fi
     offer_put_back "$out/$path" "/$path" 1
   fi
   echo "取り出したものは $RESTORE_ROOT に残っています。要らなくなったら消してください（システムのものは sudo rm -rf）。"

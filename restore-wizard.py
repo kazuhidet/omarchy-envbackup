@@ -30,6 +30,11 @@ SYSTEM_PROTECTED = (
     'etc/systemd/system', 'etc/systemd/user',
 )
 SYSTEM_ALLOWED = ('etc', 'opt', 'usr/local', 'root')
+# Boot area and firmware copied off Windows. A reinstall brings its own boot
+# loader, kernels and entries, so boot files are only ever ADDED where nothing
+# exists yet; only the extracted firmware may replace a live file.
+BOOT_ALLOWED = ('boot', 'efi', 'usr/lib/firmware/updates')
+BOOT_REPLACEABLE = ('usr/lib/firmware/updates',)
 # Device pairing, fingerprints and J715 state in var/lib are intentionally excluded.
 HOME_PROTECTED = (
     '.cache', '.local/share/Trash', '.local/share/keyrings', '.config/envbackup',
@@ -112,6 +117,13 @@ def valid_name(name):
 
 def system_allowed(name):
     return valid_name(name) and under(name, SYSTEM_ALLOWED) and not under(name, SYSTEM_PROTECTED)
+
+
+def boot_allowed(name, root=Path('/')):
+    if not (valid_name(name) and under(name, BOOT_ALLOWED)):
+        return False
+    target = root / name
+    return under(name, BOOT_REPLACEABLE) or not (target.exists() or target.is_symlink())
 
 
 def home_allowed(name):
@@ -269,25 +281,37 @@ def preview(target, data):
     print(f'バイナリまたは大きなファイル: {target}')
 
 
-def restore_system(archive, work):
+def restore_system(archive, work, kind='system'):
     if os.geteuid() != 0:
         raise ValueError('システム復元には root 権限が必要です')
+    if kind == 'boot':
+        allowed = boot_allowed
+        header = ('起動領域・ファームウェアの復元候補（起動領域は今は無いファイルだけ。'
+                  'ファームウェアは置き換え可。Space で選択）')
+    else:
+        allowed = system_allowed
+        header = 'システム復元候補（保護項目は除外済み。Space で選択）'
     with tarfile.open(archive, 'r:*') as tar:
         members = {}
         directories = {}
         for member in tar:
             name = member.name.rstrip('/')
-            if system_allowed(name) and member.isdir():
+            if not valid_name(name):
+                continue
+            if member.isdir() and (kind == 'boot' and under(name, BOOT_ALLOWED) or allowed(name)):
                 directories[name] = member
-            if system_allowed(name) and (member.isfile() or member.issym()):
+            if (member.isfile() or member.issym()) and allowed(name):
                 if name in members:
                     raise ValueError(f'アーカイブ内のパスが重複しています: {name}')
                 members[name] = member
-        selected = choose('システム復元候補（保護項目は除外済み。Space で選択）', sorted(members), True)
-        (work / 'system-plan.json').write_text(json.dumps(selected, ensure_ascii=False, indent=2))
+        selected = choose(header, sorted(members), True)
+        (work / f'{kind}-plan.json').write_text(json.dumps(selected, ensure_ascii=False, indent=2))
         for name in selected:
             member = members[name]
             target = Path('/') / name
+            # Re-check right before writing: never replace a boot file that appeared meanwhile.
+            if not allowed(name):
+                raise ValueError(f'復元できない場所になりました: {target}')
             check_parents(target)
             owner = member_owner(member)
             data = None
@@ -319,7 +343,7 @@ def restore_system(archive, work):
                 else:
                     with tar.extractfile(member) as src, tmp.open('wb') as dst:
                         shutil.copyfileobj(src, dst)
-            install_file(target, work / 'original-system' / name, work, writer,
+            install_file(target, work / f'original-{kind}' / name, work, writer,
                          member.mode, owner, member.mtime)
 
 
@@ -374,12 +398,14 @@ def wizard(args):
     if not home_snap:
         raise ValueError('ホームのスナップショットがありません')
     system_snap = snapshot_choice(snapshots, 'system', home_snap.get('hostname'))
+    boot_snap = snapshot_choice(snapshots, 'boot', home_snap.get('hostname'))
     paths = home_snap.get('paths', [])
     if len(paths) != 1 or not re.fullmatch(r'/home/[^/\x00-\x1f]+', paths[0]):
         raise ValueError('ホームのスナップショットは /home/<ユーザー> 1 個である必要があります')
     old_home = paths[0]
     print(f"ホーム: {home_snap['time']} / {old_home}\n復元先: {args.home}")
     print('システム: ' + (system_snap['time'] if system_snap else 'なし（ホームのみ）'))
+    print('起動領域: ' + (boot_snap['time'] if boot_snap else 'なし'))
     print('fstab・起動領域・機種固有設定・認証情報・ネットワーク情報を保護します。')
     if not confirm('選んだスナップショットを作業フォルダへ取り出しますか？'):
         return
@@ -390,7 +416,8 @@ def wizard(args):
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
     work = Path(tempfile.mkdtemp(prefix='wizard-', dir=root))
     print(f'作業フォルダ: {work}', flush=True)
-    (work / 'snapshots.json').write_text(json.dumps({'home': home_snap, 'system': system_snap}, indent=2))
+    (work / 'snapshots.json').write_text(json.dumps(
+        {'home': home_snap, 'system': system_snap, 'boot': boot_snap}, indent=2))
     journal(work, {'status': 'started', 'home': str(args.home)})
     stage = work / 'home'
     # Restore a concrete ID, with verification, before changing the live home.
@@ -408,12 +435,27 @@ def wizard(args):
             for member in tar:
                 if not valid_name(member.name.rstrip('/')):
                     raise ValueError(f'不正なアーカイブパス: {member.name}')
+    boot_archive = work / 'boot.tar'
+    if boot_snap:
+        with boot_archive.open('wb') as stream:
+            run([*restic, 'dump', boot_snap['id'], '/boot.tar'], stdout=stream)
+        with tarfile.open(boot_archive) as tar:
+            for member in tar:
+                if not valid_name(member.name.rstrip('/')):
+                    raise ValueError(f'不正なアーカイブパス: {member.name}')
     lists = source / '.local/state/envbackup/lists'
     if confirm('保存された一覧から追加パッケージを選びますか？'):
         restore_packages(lists, work)
     if system_snap and confirm('システム設定を差分を見ながら復元しますか？ sudo 認証が必要になる場合があります。'):
         # This is an interactive, explicitly confirmed operation, not timer sudo.
         run(['sudo', sys.executable, Path(__file__).resolve(), '--apply-system', archive, '--work', work])
+    if boot_snap:
+        print(f'起動領域の控え: {boot_archive}（中身は tar -tf で確認できます）')
+        print(f'元の起動経路の記録: {lists / "boot-info.txt"}')
+        if confirm('起動領域・ファームウェアを選んで戻しますか？ 起動領域は今は無いファイルだけを追加し、'
+                   '新しいインストールのローダーやカーネルは置き換えません。'):
+            run(['sudo', sys.executable, Path(__file__).resolve(), '--apply-system', boot_archive,
+                 '--kind', 'boot', '--work', work])
     protected = []
     for path in [*args.protect_home, args.work_root, Path(__file__).resolve().parent, args.repo]:
         absolute = Path(path).expanduser()
@@ -440,6 +482,7 @@ def main():
     parser.add_argument('--protect-home', action='append', default=[])
     parser.add_argument('--apply-system', type=Path)
     parser.add_argument('--apply-home', type=Path)
+    parser.add_argument('--kind', choices=('system', 'boot'), default='system')
     parser.add_argument('--work', type=Path)
     args = parser.parse_args()
     os.umask(0o077)
@@ -451,7 +494,7 @@ def main():
         elif args.apply_system:
             if not args.work:
                 parser.error('--work is required')
-            restore_system(args.apply_system, args.work)
+            restore_system(args.apply_system, args.work, args.kind)
         elif args.repo:
             wizard(args)
         else:
