@@ -34,7 +34,8 @@ HOST=$(hostname)
 source "$CONF"
 # 起動領域（/boot、ESP）と取り出したファームウェア。古い設定ファイルには無いので既定値を入れる。
 # sudoers/envbackup-backup の envbackup-systar の引数と同じ順序にすること。
-if [ -z "${BOOT_PATHS+x}" ]; then BOOT_PATHS=(boot efi usr/lib/firmware/updates); fi
+# 空の配列（保存しない）と未設定を区別するため、${BOOT_PATHS+x} ではなく declare -p で調べる。
+declare -p BOOT_PATHS >/dev/null 2>&1 || BOOT_PATHS=(boot efi usr/lib/firmware/updates)
 # 追加の作業ディレクトリ。古い設定ファイルには無いので、無ければ空にする。
 INCLUDE_PATHS=("${INCLUDE_PATHS[@]}")
 INCLUDE_EXCLUDES=("${INCLUDE_EXCLUDES[@]}")

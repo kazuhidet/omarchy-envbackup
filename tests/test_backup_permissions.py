@@ -74,10 +74,10 @@ class PermissionTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 helper.launch()
 
-    def shell(self, extra):
+    def shell(self, extra, config=''):
         with tempfile.TemporaryDirectory() as folder:
             conf = Path(folder) / 'config.sh'
-            conf.write_text((ROOT / 'config.default.sh').read_text())
+            conf.write_text((ROOT / 'config.default.sh').read_text() + '\n' + config)
             log = Path(folder) / 'commands'
             bootstrap = (ROOT / 'envbackup').read_text().split('\ncase "${1:-menu}"')[0]
             result = subprocess.run(['bash', '-c', bootstrap + '\n' + extra],
@@ -152,6 +152,20 @@ backup_one usb test-repo
                 self.assertIn('--tag home', commands)
                 self.assertIn('--tag system', commands)
                 self.assertNotIn('forget', commands)
+
+    def test_boot_paths_empty_disables_and_unset_uses_default(self):
+        for config, expected in (('BOOT_PATHS=()', None),
+                                 ('unset BOOT_PATHS', 'boot efi usr/lib/firmware/updates'),
+                                 ('BOOT_PATHS=(boot)', 'boot')):
+            with self.subTest(config=config):
+                result, commands = self.shell(self.INCLUDE + 'backup_one usb test-repo\n', config)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                lines = [x for x in commands.splitlines() if '--tag boot' in x]
+                if expected is None:
+                    self.assertEqual(lines, [])
+                else:
+                    self.assertEqual(len(lines), 1)
+                    self.assertTrue(lines[0].endswith('envbackup-systar ' + expected), lines[0])
 
 
 if __name__ == '__main__':
