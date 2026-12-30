@@ -24,6 +24,7 @@ envbackup setup        # 同じパスフレーズを入力する（リポジト�
 R=/path/to/Transfer/@USB_DIR@
 restic -r $R snapshots
 restic -r $R restore latest --tag home --host @HOST@ --target ~/restore/home          # ホーム
+restic -r $R restore latest --tag include --host @HOST@ --target ~/restore/include    # 追加ディレクトリ（INCLUDE_PATHS を設定していた場合）
 restic -r $R dump --tag system --host @HOST@ latest /system.tar > ~/restore/system.tar  # システム（tar）
 restic -r $R dump --tag boot --host @HOST@ latest /boot.tar > ~/restore/boot.tar        # 起動領域・ESP・ファームウェア（tar）
 ```

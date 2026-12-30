@@ -2,6 +2,7 @@
 """Interactive restore of an envbackup repository. Never invoked by a timer."""
 import argparse
 import difflib
+import filecmp
 import grp
 import json
 import os
@@ -41,6 +42,10 @@ HOME_PROTECTED = (
     '.local/state/envbackup', 'envbackup-restore', 'envbackup-mount',
     '.config/systemd/user', '.local/bin/envbackup',
 )
+# INCLUDE_PATHS restores write below /, so keep the running system out of reach.
+INCLUDE_PROTECTED = SYSTEM_PROTECTED + (
+    'boot', 'efi', 'dev', 'proc', 'run', 'sys', 'usr/lib', 'usr/bin',
+)
 
 
 class Cancelled(Exception):
@@ -48,6 +53,7 @@ class Cancelled(Exception):
 
 
 HOME_HELPER = '/usr/local/libexec/envbackup-restore-home'
+INSTALLED_WIZARD = '/usr/local/libexec/envbackup-restore-wizard.py'
 
 
 def privileged_home(operation, *args):
@@ -214,6 +220,30 @@ def copy_leaf(source, target, backup, work):
                  metadata=lambda tmp: shutil.copystat(source, tmp, follow_symlinks=False))
 
 
+def apply_tree(candidates, source, destination, work, saved):
+    new_directories = []
+    # Parents first, and never replace a live directory or follow directory links.
+    for source_path in sorted(candidates, key=lambda p: (len(p.parts), str(p))):
+        rel = source_path.relative_to(source)
+        target = destination / rel
+        if source_path.is_dir() and not source_path.is_symlink():
+            check_parents(target)
+            if target.is_symlink() or (target.exists() and not target.is_dir()):
+                raise ValueError(f'ディレクトリとの衝突: {target}')
+            if not target.exists():
+                target.mkdir(parents=True, mode=source_path.stat().st_mode & 0o777)
+                os.chmod(target, source_path.stat().st_mode & 0o777)
+                new_directories.append((source_path, target))
+                journal(work, {'status': 'directory-created', 'target': str(target)})
+        else:
+            copy_leaf(source_path, target, saved / rel, work)
+    for source_path, target in reversed(new_directories):
+        info = source_path.stat()
+        if can_preserve_owner():
+            os.chown(target, info.st_uid, info.st_gid)
+        shutil.copystat(source_path, target, follow_symlinks=False)
+
+
 def restore_home(source, home, work, protected=()):
     def allowed(path):
         name = path.relative_to(source).as_posix()
@@ -230,27 +260,67 @@ def restore_home(source, home, work, protected=()):
         [p.relative_to(source).as_posix() for p in candidates], ensure_ascii=False, indent=2))
     if not candidates or not confirm(f'{home} に {len(candidates)} 項目を復元しますか？既存ファイルは退避します。'):
         return
-    new_directories = []
-    # Parents first, and never replace a live directory or follow directory links.
-    for source_path in sorted(candidates, key=lambda p: (len(p.parts), str(p))):
-        rel = source_path.relative_to(source)
-        target = home / rel
-        if source_path.is_dir() and not source_path.is_symlink():
-            check_parents(target)
-            if target.is_symlink() or (target.exists() and not target.is_dir()):
-                raise ValueError(f'ディレクトリとの衝突: {target}')
-            if not target.exists():
-                target.mkdir(parents=True, mode=source_path.stat().st_mode & 0o777)
-                os.chmod(target, source_path.stat().st_mode & 0o777)
-                new_directories.append((source_path, target))
-                journal(work, {'status': 'directory-created', 'target': str(target)})
-        else:
-            copy_leaf(source_path, target, work / 'original-home' / rel, work)
-    for source_path, target in reversed(new_directories):
-        info = source_path.stat()
-        if can_preserve_owner():
-            os.chown(target, info.st_uid, info.st_gid)
-        shutil.copystat(source_path, target, follow_symlinks=False)
+    apply_tree(candidates, source, home, work, work / 'original-home')
+
+
+def include_root(path):
+    """Absolute INCLUDE_PATHS entry -> validated path relative to /."""
+    name = path[1:] if path.startswith('/') else ''
+    if not valid_name(name) or name == '.':
+        raise ValueError(f'追加ディレクトリのパスが不正です: {path!r}')
+    return name
+
+
+def glob_escape(path):
+    return re.sub(r'([\[\]\\*?])', r'\\\1', path)
+
+
+def restore_include(source, paths, work, protected=(), destination=Path('/')):
+    """Restore staged INCLUDE_PATHS; source mirrors / and holds only those trees."""
+    roots = sorted((include_root(p) for p in paths), key=len, reverse=True)
+
+    def group(name):
+        for root in roots:
+            if name == root:
+                return '/' + root
+            if name.startswith(root + '/'):
+                return f"/{root}/{name[len(root) + 1:].split('/')[0]}"
+        return None
+
+    groups = {}
+    skipped = []
+    entries = list(leaves(source))
+    entries += [Path(parent) / name for parent, dirs, _ in os.walk(source, followlinks=False, onerror=walk_error)
+                for name in dirs if not (Path(parent) / name).is_symlink()]
+    for path in entries:
+        name = path.relative_to(source).as_posix()
+        label = group(name)
+        mode = path.lstat().st_mode
+        # The roots themselves and their parents are only created when needed below.
+        if label is None or (name in roots and stat.S_ISDIR(mode)):
+            continue
+        if (not valid_name(name) or under(name, INCLUDE_PROTECTED) or under(name, protected)
+                or not (stat.S_ISREG(mode) or stat.S_ISLNK(mode) or stat.S_ISDIR(mode))):
+            skipped.append(name)
+            continue
+        groups.setdefault(label, []).append(path)
+    if skipped:
+        (work / 'include-skipped.json').write_text(json.dumps(skipped, ensure_ascii=False, indent=2))
+        print(f'保護対象・特殊ファイル・制御文字を含む名前の {len(skipped)} 項目は戻しません: '
+              f"{work / 'include-skipped.json'}")
+    selected = choose('戻す追加ディレクトリの項目（Space で選択、Enter で確定）', sorted(groups), True)
+    candidates = {p for label in selected for p in groups[label]}
+    count = len(candidates)
+    for path in list(candidates):
+        for parent in path.parents:
+            if parent == source:
+                break
+            candidates.add(parent)
+    (work / 'include-plan.json').write_text(json.dumps(
+        sorted(p.relative_to(source).as_posix() for p in candidates), ensure_ascii=False, indent=2))
+    if not candidates or not confirm(f'元の場所に {count} 項目を復元しますか？既存ファイルは退避します。'):
+        return
+    apply_tree(candidates, source, destination, work, work / 'original-include')
 
 
 def member_owner(member):
@@ -399,6 +469,7 @@ def wizard(args):
         raise ValueError('ホームのスナップショットがありません')
     system_snap = snapshot_choice(snapshots, 'system', home_snap.get('hostname'))
     boot_snap = snapshot_choice(snapshots, 'boot', home_snap.get('hostname'))
+    include_snap = snapshot_choice(snapshots, 'include', home_snap.get('hostname'))
     paths = home_snap.get('paths', [])
     if len(paths) != 1 or not re.fullmatch(r'/home/[^/\x00-\x1f]+', paths[0]):
         raise ValueError('ホームのスナップショットは /home/<ユーザー> 1 個である必要があります')
@@ -406,18 +477,27 @@ def wizard(args):
     print(f"ホーム: {home_snap['time']} / {old_home}\n復元先: {args.home}")
     print('システム: ' + (system_snap['time'] if system_snap else 'なし（ホームのみ）'))
     print('起動領域: ' + (boot_snap['time'] if boot_snap else 'なし'))
+    print('追加ディレクトリ: ' + (f"{include_snap['time']} / {' '.join(include_snap['paths'])}"
+                                  if include_snap else 'なし'))
+    include_paths = []
+    if include_snap:
+        include_paths = choose('取り出す追加ディレクトリ（Space で選択。選ばなければ飛ばす）',
+                               [p for p in include_snap['paths'] if include_root(p)], True)
     print('fstab・起動領域・機種固有設定・認証情報・ネットワーク情報を保護します。')
     if not confirm('選んだスナップショットを作業フォルダへ取り出しますか？'):
         return
     if not Path(HOME_HELPER).is_file():
         raise ValueError('復元用ヘルパーがありません。install.sh を再実行してください')
+    if include_paths and not (Path(INSTALLED_WIZARD).is_file()
+                              and filecmp.cmp(INSTALLED_WIZARD, Path(__file__).resolve(), shallow=False)):
+        raise ValueError('配置済みの復元ウィザードの版が違います。install.sh を再実行してください')
     root = Path(args.work_root).expanduser()
     check_parents(root / 'placeholder')
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
     work = Path(tempfile.mkdtemp(prefix='wizard-', dir=root))
     print(f'作業フォルダ: {work}', flush=True)
     (work / 'snapshots.json').write_text(json.dumps(
-        {'home': home_snap, 'system': system_snap, 'boot': boot_snap}, indent=2))
+        {'home': home_snap, 'system': system_snap, 'boot': boot_snap, 'include': include_snap}, indent=2))
     journal(work, {'status': 'started', 'home': str(args.home)})
     stage = work / 'home'
     # Restore a concrete ID, with verification, before changing the live home.
@@ -426,6 +506,13 @@ def wizard(args):
     source = stage
     if not source.is_dir() or source.is_symlink():
         raise ValueError('取り出したホームが見つかりません')
+    include_stage = work / 'include'
+    if include_paths:
+        patterns = []
+        for path in include_paths:
+            patterns += ['--include', glob_escape(path)]
+        privileged_home('restore', '-r', args.repo, include_snap['id'], *patterns,
+                        '--target', include_stage, '--verify')
     archive = work / 'system.tar'
     if system_snap:
         with archive.open('wb') as stream:
@@ -468,6 +555,16 @@ def wizard(args):
     for relative in protected:
         apply_args += ['--protect-home', relative]
     privileged_home('apply-home', *apply_args)
+    if include_paths:
+        # Same helper operation; the installed wizard dispatches on --apply-include.
+        apply_args = ['--apply-include', str(include_stage), '--work', str(work)]
+        for path in include_paths:
+            apply_args += ['--include-path', path]
+        for path in [*args.protect_home, args.home, args.work_root, Path(__file__).resolve().parent, args.repo]:
+            absolute = Path(path).expanduser()
+            if absolute.is_absolute():
+                apply_args += ['--protect-include', absolute.relative_to('/').as_posix()]
+        privileged_home('apply-home', *apply_args)
     journal(work, {'status': 'completed'})
     print(f'復元完了。退避ファイルと記録: {work}')
     print(f'サービスの enabled/masked 一覧などは {lists} で確認できます。')
@@ -482,6 +579,9 @@ def main():
     parser.add_argument('--protect-home', action='append', default=[])
     parser.add_argument('--apply-system', type=Path)
     parser.add_argument('--apply-home', type=Path)
+    parser.add_argument('--apply-include', type=Path)
+    parser.add_argument('--include-path', action='append', default=[])
+    parser.add_argument('--protect-include', action='append', default=[])
     parser.add_argument('--kind', choices=('system', 'boot'), default='system')
     parser.add_argument('--work', type=Path)
     args = parser.parse_args()
@@ -491,6 +591,10 @@ def main():
             if not args.work or not can_preserve_owner():
                 raise ValueError('ホームの適用には復元用ヘルパーと --work が必要です')
             restore_home(args.apply_home, Path(args.home), args.work, args.protect_home)
+        elif args.apply_include:
+            if not args.work or not args.include_path or not can_preserve_owner():
+                raise ValueError('追加ディレクトリの適用には復元用ヘルパーと --work、--include-path が必要です')
+            restore_include(args.apply_include, args.include_path, args.work, args.protect_include)
         elif args.apply_system:
             if not args.work:
                 parser.error('--work is required')

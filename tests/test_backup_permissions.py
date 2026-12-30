@@ -116,6 +116,43 @@ backup_one usb test-repo
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('forget', commands)
 
+    INCLUDE = '''
+say() { :; }
+rs_read() { printf 'read %s\\n' "$*" >> "$TEST_COMMAND_LOG"; }
+rs() { printf 'normal %s\\n' "$*" >> "$TEST_COMMAND_LOG"; }
+'''
+
+    def test_include_paths_unset_or_empty_are_not_backed_up(self):
+        for setting in ('', 'INCLUDE_PATHS=()'):
+            result, commands = self.shell(self.INCLUDE + setting + '\nbackup_one usb test-repo\n')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertNotIn('--tag include', commands)
+
+    def test_include_paths_are_backed_up_with_own_excludes(self):
+        with tempfile.TemporaryDirectory(dir='/var/tmp') as path:
+            result, commands = self.shell(self.INCLUDE + f'''
+INCLUDE_PATHS=("{path}" /usr/share)
+INCLUDE_EXCLUDES=(node_modules)
+backup_one usb test-repo
+''')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        line = next(x for x in commands.splitlines() if '--tag include' in x)
+        self.assertTrue(line.startswith('read '))
+        self.assertTrue(line.endswith(f'--exclude node_modules -- {path} /usr/share'), line)
+        self.assertIn('forget', commands)
+
+    def test_bad_include_path_fails_but_saves_the_rest(self):
+        for bad in ('/', 'Users', '/usr/', '/usr/../etc', '/run/media', '/bin', '/missing-envbackup', '$HOME/x'):
+            with self.subTest(bad=bad):
+                result, commands = self.shell(
+                    self.INCLUDE + f'INCLUDE_PATHS=("{bad}")\nbackup_one usb test-repo\n')
+                self.assertEqual(result.returncode, 1)
+                self.assertIn('INCLUDE_PATHS', result.stderr)
+                self.assertNotIn('--tag include', commands)
+                self.assertIn('--tag home', commands)
+                self.assertIn('--tag system', commands)
+                self.assertNotIn('forget', commands)
+
 
 if __name__ == '__main__':
     unittest.main()

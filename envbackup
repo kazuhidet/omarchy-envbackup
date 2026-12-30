@@ -7,7 +7,7 @@
 #   envbackup snapshots      スナップショットの一覧
 #   envbackup cleanup        古い世代の整理・未使用データの容量解放
 #   envbackup unlock         リポジトリの古いロックだけを解除する
-#   envbackup restore-file   ファイルを 1 つ選んで取り出す（必要なら元の場所に戻す）。ホーム・システム・起動領域から選べる
+#   envbackup restore-file   ファイルを 1 つ選んで取り出す（必要なら元の場所に戻す）。ホーム・追加ディレクトリ・システム・起動領域から選べる
 #   envbackup restore        新規インストール後の全体復元ウィザード
 #   envbackup mount          スナップショットをフォルダとして開く
 #   envbackup export-tool    ツール一式と BOOTSTRAP.md を USB に置く（バックアップのたびにも自動で行う）
@@ -24,6 +24,7 @@ LISTS_DIR=$STATE_DIR/lists
 LOG_DIR=$STATE_DIR/log
 SYSTAR=/usr/local/libexec/envbackup-systar
 READ_HELPER=/usr/local/libexec/envbackup-read
+RESTORE_HELPER=/usr/local/libexec/envbackup-restore-home
 RESTORE_ROOT=$HOME/envbackup-restore
 MOUNT_DIR=$HOME/envbackup-mount
 HOST=$(hostname)
@@ -34,6 +35,9 @@ source "$CONF"
 # 起動領域（/boot、ESP）と取り出したファームウェア。古い設定ファイルには無いので既定値を入れる。
 # sudoers/envbackup-backup の envbackup-systar の引数と同じ順序にすること。
 if [ -z "${BOOT_PATHS+x}" ]; then BOOT_PATHS=(boot efi usr/lib/firmware/updates); fi
+# 追加の作業ディレクトリ。古い設定ファイルには無いので、無ければ空にする。
+INCLUDE_PATHS=("${INCLUDE_PATHS[@]}")
+INCLUDE_EXCLUDES=("${INCLUDE_EXCLUDES[@]}")
 
 export RESTIC_PASSWORD_COMMAND="secret-tool lookup service $SECRET_ID"
 
@@ -160,6 +164,25 @@ rs_read() {
   restic_result "$rc"
 }
 
+# INCLUDE_PATHS の書き方と、実際にあるかを確かめる。
+include_paths_ok() {
+  local p ok=0
+  for p in "${INCLUDE_PATHS[@]}"; do
+    if [[ "$p" != /?* || "$p" == */ || "$p/" == *//* || "$p/" == */./* || "$p/" == */../* || "$p" == *[[:cntrl:]]* ]]; then
+      warn "INCLUDE_PATHS: 絶対パスで書いてください（/ だけ、末尾の /、. や .. は使えません）: $p"; ok=1
+    elif [[ "$p/" == /proc/* || "$p/" == /sys/* || "$p/" == /dev/* || "$p/" == /run/* ]]; then
+      warn "INCLUDE_PATHS: この場所は保存できません: $p"; ok=1
+    elif [[ "$p/" == "$HOME/"* || "$HOME/" == "$p/"* ]]; then
+      warn "INCLUDE_PATHS: ホームと重なっています（ホームは別に保存しています）: $p"; ok=1
+    elif [ -L "$p" ]; then
+      warn "INCLUDE_PATHS: シンボリックリンクです。リンク先のパスを書いてください: $p"; ok=1
+    elif [ ! -e "$p" ]; then
+      warn "INCLUDE_PATHS: 見つかりません: $p"; ok=1
+    fi
+  done
+  return $ok
+}
+
 backup_one() {
   local name=$1 url=$2 ex=() e incomplete=0
   for e in "${HOME_EXCLUDES[@]}"; do ex+=(--exclude "$e"); done
@@ -167,6 +190,18 @@ backup_one() {
 
   say "\n== $name: ホーム"
   rs_read -r "$url" "${quiet[@]}" --host "$HOST" --tag home --exclude-caches "${ex[@]}" "$HOME" || incomplete=1
+
+  if [ ${#INCLUDE_PATHS[@]} -gt 0 ]; then
+    say "\n== $name: 追加ディレクトリ（${INCLUDE_PATHS[*]}）"
+    # 一部だけのスナップショットは作らない。ほかの種類の保存は続ける。
+    if include_paths_ok; then
+      ex=()
+      for e in "${INCLUDE_EXCLUDES[@]}"; do ex+=(--exclude "$e"); done
+      rs_read -r "$url" "${quiet[@]}" --host "$HOST" --tag include --exclude-caches "${ex[@]}" -- "${INCLUDE_PATHS[@]}" || incomplete=1
+    else
+      incomplete=1
+    fi
+  fi
 
   say "\n== $name: システム（root の tar）"
   rs -r "$url" backup "${quiet[@]}" --host "$HOST" --tag system \
@@ -283,7 +318,7 @@ cmd_cleanup() (
       policy=("${KEEP[@]}")
       ;;
     各種類の最新N世代を残す)
-      count=$(gum input --header "各種類（home・system・pkgcache など）で残す世代数" --value 3) || exit 0
+      count=$(gum input --header "各種類（home・include・system・pkgcache など）で残す世代数" --value 3) || exit 0
       [[ "$count" =~ ^[1-9][0-9]{0,3}$ ]] || die "世代数は1～9999の整数で入力してください"
       policy=(--keep-last "$count")
       ;;
@@ -336,10 +371,22 @@ offer_put_back() {
   echo "戻しました: $dest"
 }
 
+# restic の --include はパターンなので、記号をそのままの文字として扱わせる。
+glob_escape() { sed 's/[][\\*?]/\\&/g' <<<"$1"; }
+
+# INCLUDE_PATHS のスナップショットのうち、指定した場所とその中だけを並べる（途中の親ディレクトリは出さない）。
+list_include() {
+  local url=$1 snap=$2 roots
+  roots=$(restic -r "$url" snapshots "$snap" --json | jq -r '.[0].paths[]') || return 1
+  restic -r "$url" ls "$snap" | ROOTS=$roots awk '
+    BEGIN { n = split(ENVIRON["ROOTS"], r, "\n") }
+    { for (i = 1; i <= n; i++) if ($0 == r[i] || index($0, r[i] "/") == 1) { print; next } }'
+}
+
 cmd_restore_file() {
   local url kind snap path ts out
   url=$(pick_repo)
-  kind=$(gum choose --header "どれから取り出しますか" "ホーム" "システム（/etc など）" "起動領域（/boot、ESP、ファームウェア）") || return 0
+  kind=$(gum choose --header "どれから取り出しますか" "ホーム" "追加ディレクトリ（INCLUDE_PATHS）" "システム（/etc など）" "起動領域（/boot、ESP、ファームウェア）") || return 0
   ts=$(date +%Y%m%d-%H%M%S)
   if [ "$kind" = "ホーム" ]; then
     snap=$(pick_snapshot "$url" home) || return 0
@@ -349,6 +396,18 @@ cmd_restore_file() {
     restic -r "$url" restore "$snap" --include "$path" --target "$out"
     echo "取り出しました: $out$path"
     offer_put_back "$out$path" "$path" 0
+  elif [ "$kind" = "追加ディレクトリ（INCLUDE_PATHS）" ]; then
+    [ -f "$RESTORE_HELPER" ] || die "復元用ヘルパーがありません。install.sh を実行してください"
+    snap=$(pick_snapshot "$url" include) || return 0
+    echo "ファイルの一覧を読んでいます…"
+    path=$(list_include "$url" "$snap" | gum filter --placeholder "取り出すファイルかフォルダ") || return 0
+    [ -n "$path" ] || return 0
+    out=$RESTORE_ROOT/$ts
+    # 所有者と権限も戻すため、復元用ヘルパーで取り出す。
+    python3 -I -c 'import json, os, sys; json.dump(dict(os.environ), sys.stdout)' \
+      | sudo "$RESTORE_HELPER" restore -r "$url" "$snap" --include "$(glob_escape "$path")" --target "$out"
+    echo "取り出しました: $out$path"
+    offer_put_back "$out$path" "$path" 1
   else
     local tag=system
     [ "$kind" = "システム（/etc など）" ] || tag=boot
@@ -364,7 +423,7 @@ cmd_restore_file() {
     fi
     offer_put_back "$out/$path" "/$path" 1
   fi
-  echo "取り出したものは $RESTORE_ROOT に残っています。要らなくなったら消してください（システムのものは sudo rm -rf）。"
+  echo "取り出したものは $RESTORE_ROOT に残っています。要らなくなったら消してください（システムと追加ディレクトリのものは sudo rm -rf）。"
 }
 
 cmd_mount() {

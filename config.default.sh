@@ -25,6 +25,14 @@ HOME_EXCLUDES=(
   "*.sock"
 )
 
+# 追加の作業ディレクトリ: ホームの外にあるものを絶対パスで並べる。タグ include で保存する。空なら保存しない。例:
+#   INCLUDE_PATHS=(/Users /srv/work)
+# ホームと重なる場所、/、/proc・/sys・/dev・/run、シンボリックリンクは指定できない。
+# 指定した場所が見つからないとき（ディスクが外れているなど）は、失敗として通知する。
+INCLUDE_PATHS=()
+# 追加の作業ディレクトリから除外するもの（restic の --exclude パターン）。例: "node_modules" "/Users/Shared/tmp"
+INCLUDE_EXCLUDES=()
+
 # システム: / からの相対パス。root の tar でまとめて 1 つのファイル（system.tar）として保存する。
 SYSTEM_PATHS=(
   etc root opt usr/local

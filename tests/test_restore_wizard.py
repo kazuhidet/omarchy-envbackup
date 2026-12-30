@@ -315,6 +315,89 @@ class RestoreTests(unittest.TestCase):
             w.restore_home(source, home, self.work)
         self.assertEqual((home / 'document').read_text(), 'backed up')
 
+    def include_fixture(self):
+        source, live = self.root / 'stage', self.root / 'live'
+        live.mkdir()
+        for name in ('Users/Shared/a', 'Users/Shared/tool/app', 'Users/Other/b', 'srv/work/c', 'srv/unrelated'):
+            path = source / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text('snapshot')
+        os.mkfifo(source / 'Users/Shared/fifo')
+        (source / 'Users').chmod(0o751)
+        return source, live
+
+    def test_include_restores_selection_and_keeps_originals(self):
+        source, live = self.include_fixture()
+        (live / 'Users/Shared').mkdir(parents=True)
+        (live / 'Users/Shared/a').write_text('live')
+        (live / 'Users/Shared/extra').write_text('live')
+        seen = []
+        def select(_, values, multiple=False):
+            seen.extend(values)
+            return ['/Users/Shared', '/srv/work/c']
+        with patch.object(w, 'choose', side_effect=select), patch.object(w, 'confirm', return_value=True):
+            w.restore_include(source, ['/Users', '/srv/work'], self.work, ['Users/Shared/tool'], live)
+        self.assertEqual(seen, ['/Users/Other', '/Users/Shared', '/srv/work/c'])
+        self.assertEqual((live / 'Users/Shared/a').read_text(), 'snapshot')
+        self.assertEqual((self.work / 'original-include/Users/Shared/a').read_text(), 'live')
+        self.assertEqual((live / 'Users/Shared/extra').read_text(), 'live')
+        self.assertEqual((live / 'srv/work/c').read_text(), 'snapshot')
+        for name in ('Users/Other', 'Users/Shared/tool', 'Users/Shared/fifo', 'srv/unrelated'):
+            self.assertFalse((live / name).exists(), name)
+        self.assertIn('Users/Shared/fifo', json.loads((self.work / 'include-skipped.json').read_text()))
+
+    def test_include_creates_missing_root_with_saved_mode(self):
+        source, live = self.include_fixture()
+        with patch.object(w, 'choose', side_effect=lambda _, values, multiple: values), \
+             patch.object(w, 'confirm', return_value=True):
+            w.restore_include(source, ['/Users'], self.work, (), live)
+        self.assertEqual((live / 'Users').stat().st_mode & 0o777, 0o751)
+
+    def test_include_empty_selection_changes_nothing(self):
+        source, live = self.include_fixture()
+        with patch.object(w, 'choose', return_value=[]), patch.object(w, 'confirm') as confirm:
+            w.restore_include(source, ['/Users'], self.work, (), live)
+        confirm.assert_not_called()
+        self.assertEqual(list(live.iterdir()), [])
+
+    def test_include_protects_system_and_rejects_bad_roots(self):
+        source, live = self.root / 'stage', self.root / 'live'
+        live.mkdir()
+        (source / 'etc').mkdir(parents=True)
+        (source / 'etc/fstab').write_text('old')
+        with patch.object(w, 'choose', side_effect=lambda _, values, multiple: values), \
+             patch.object(w, 'confirm', return_value=True):
+            w.restore_include(source, ['/etc'], self.work, (), live)
+        self.assertFalse((live / 'etc/fstab').exists())
+        for bad in ('/', 'Users', '/a/../b', '//Users', ''):
+            with self.assertRaises(ValueError):
+                w.include_root(bad)
+
+    @unittest.skipUnless(shutil.which('restic'), 'restic is required')
+    def test_real_restic_include_round_trip_with_glob_characters(self):
+        repo, live = self.root / 'repo', self.root / 'live'
+        live.mkdir()
+        first, other = self.root / 'data [1]*', self.root / 'data 1x'
+        for path in (first, other):
+            path.mkdir()
+            (path / 'file').write_text(path.name)
+        env = dict(os.environ, RESTIC_PASSWORD='test-password', RESTIC_CACHE_DIR=str(self.root / 'cache'))
+        env.pop('RESTIC_PASSWORD_COMMAND', None)
+        def restic(*args):
+            return subprocess.run(['restic', '-r', str(repo), *map(str, args)], env=env, check=True,
+                                  text=True, stdout=subprocess.PIPE).stdout
+        restic('init')
+        restic('backup', '--tag', 'include', '--', first, other)
+        snap = json.loads(restic('snapshots', '--json'))[0]
+        self.assertEqual(sorted(snap['paths']), sorted([str(first), str(other)]))
+        stage = self.work / 'include'
+        restic('restore', snap['id'], '--include', w.glob_escape(str(first)), '--target', stage, '--verify')
+        with patch.object(w, 'choose', side_effect=lambda _, values, multiple: values), \
+             patch.object(w, 'confirm', return_value=True):
+            w.restore_include(stage, [str(first)], self.work, (), live)
+        self.assertEqual((live / str(first)[1:] / 'file').read_text(), first.name)
+        self.assertFalse((live / str(other)[1:]).exists())
+
 
 if __name__ == '__main__':
     unittest.main()
