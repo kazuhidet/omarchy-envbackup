@@ -68,6 +68,40 @@ class RestoreTests(unittest.TestCase):
         for name in ('etc/application/settings.conf', 'usr/local/bin/example', 'opt/app/file'):
             self.assertTrue(w.system_allowed(name))
 
+    def test_boot_only_adds_missing_files_but_firmware_may_replace(self):
+        live = self.root / 'live'
+        (live / 'boot/efi/EFI/slbounce').mkdir(parents=True)
+        (live / 'boot/efi/EFI/slbounce/slbounce.efi').write_bytes(b'existing')
+        (live / 'usr/lib/firmware/updates').mkdir(parents=True)
+        (live / 'usr/lib/firmware/updates/fw.mbn').write_bytes(b'existing')
+        self.assertFalse(w.boot_allowed('boot/efi/EFI/slbounce/slbounce.efi', live))
+        self.assertTrue(w.boot_allowed('boot/efi/startup.nsh', live))
+        self.assertTrue(w.boot_allowed('efi/EFI/slbounce/slbounce.efi', live))
+        self.assertTrue(w.boot_allowed('usr/lib/firmware/updates/fw.mbn', live))
+        for name in ('etc/fstab', 'usr/lib/firmware/qcom/a.mbn', 'boot/../etc/x',
+                     '/boot/x', 'bootx/file'):
+            with self.subTest(name=name):
+                self.assertFalse(w.boot_allowed(name, live))
+
+    def test_boot_restore_offers_only_allowed_members(self):
+        archive = self.work / 'boot.tar'
+        with tarfile.open(archive, 'w') as tar:
+            for name in ('boot/new-entry.cfg', 'etc/passwd', 'usr/lib/firmware/updates/fw.mbn'):
+                tar.addfile(tarfile.TarInfo(name))
+        offered = {}
+
+        def fake_choose(header, values, multiple=False):
+            offered['values'] = values
+            return []
+        with patch.object(w.os, 'geteuid', return_value=0), \
+             patch.object(w, 'boot_allowed', side_effect=lambda n: w.under(n, w.BOOT_ALLOWED)), \
+             patch.object(w, 'choose', side_effect=fake_choose), \
+             patch.object(w, 'install_file') as install:
+            w.restore_system(archive, self.work, 'boot')
+        self.assertEqual(offered['values'], ['boot/new-entry.cfg', 'usr/lib/firmware/updates/fw.mbn'])
+        self.assertEqual(json.loads((self.work / 'boot-plan.json').read_text()), [])
+        install.assert_not_called()
+
     def test_existing_file_and_link_saved_before_replace(self):
         source = self.root / 'source'
         source.write_text('new')

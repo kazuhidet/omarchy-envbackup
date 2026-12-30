@@ -25,6 +25,7 @@ R=/path/to/Transfer/@USB_DIR@
 restic -r $R snapshots
 restic -r $R restore latest --tag home --host @HOST@ --target ~/restore/home          # ホーム
 restic -r $R dump --tag system --host @HOST@ latest /system.tar > ~/restore/system.tar  # システム（tar）
+restic -r $R dump --tag boot --host @HOST@ latest /boot.tar > ~/restore/boot.tar        # 起動領域・ESP・ファームウェア（tar）
 ```
 
 ## 戻さないもの（J715 の場合）
@@ -32,3 +33,4 @@ restic -r $R dump --tag system --host @HOST@ latest /system.tar > ~/restore/syst
 - カーネル、J715 の音声のファイル
 
 これらは、新規インストールで作られたものが正しいので、バックアップから戻しません。
+起動領域（タグ `boot`）は控えとして保存しています。ウィザードでは、新しいインストールに無いファイルの追加と、取り出したファームウェアの置き換えだけができます。

@@ -31,6 +31,12 @@ SYSTEM_PATHS=(
   var/lib/j715 var/lib/bluetooth var/lib/NetworkManager var/lib/iwd var/lib/fprint
 )
 
+# 起動領域: / からの相対パス。システムとは別の tar（boot.tar）にして、タグ boot で保存する。
+# /boot（カーネル、initramfs、GRUB・systemd-boot の設定、DTB）、ESP（/boot/efi または /efi）、
+# Windows から取り出したファームウェア（/usr/lib/firmware/updates）。空にすると保存しない。
+# 変えたら sudoers/envbackup-backup の 2 本目の envbackup-systar の行も同じ順序で変える。
+BOOT_PATHS=(boot efi usr/lib/firmware/updates)
+
 # pacman のキャッシュ（/var/cache/pacman/pkg）も保存する（1/0）。版を合わせて戻すときに使う。
 PKGCACHE=1
 
